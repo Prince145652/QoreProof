@@ -1,0 +1,27 @@
+{
+  "name": "qoreproof",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A minimal Vite + React + TypeScript QoreChain dApp using @qorechain/sdk to read balances and tokenomics.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "fail=0; for f in tests/documentHash.test.ts tests/qorexWallet.test.ts tests/proofRegistry.test.ts; do out=\".tmp-$(basename \"$f\").mjs\"; esbuild \"$f\" --bundle --platform=node --format=esm --packages=external --outfile=\"$out\" && node --test \"$out\" || fail=1; rm -f \"$out\"; done; exit $fail"
+  },
+  "dependencies": {
+    "@qorechain/qorex-types": "^0.1.0",
+    "@qorechain/sdk": "^0.14.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.0"
+  }
+}
