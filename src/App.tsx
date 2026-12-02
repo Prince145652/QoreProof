@@ -6,9 +6,10 @@ import { VerifyProofCard } from "./components/VerifyProofCard.js";
 import { WalletBar } from "./components/WalletBar.js";
 import { WalletProvider } from "./context/WalletContext.js";
 import { useWallet } from "./hooks/useWallet.js";
-import type {
-  IssuerProofsResult,
-  PreBroadcastBalanceCheck,
+import {
+  parseTxQueryParam,
+  type IssuerProofsResult,
+  type PreBroadcastBalanceCheck,
 } from "./lib/proofRegistry.js";
 import { getQoreClient, REST_URL } from "./lib/qoreClient.js";
 import { truncateAddress } from "./lib/qorexWallet.js";
@@ -124,7 +125,17 @@ function Dashboard(): JSX.Element {
   const client = useMemo(() => getQoreClient(), []);
   const { status, connection, connect } = useWallet();
 
-  const [activeSection, setActiveSection] = useState<NavSection>("dashboard");
+  const initialTxQuery = useMemo(
+    () =>
+      parseTxQueryParam(
+        typeof window !== "undefined" ? window.location.search : "",
+      ),
+    [],
+  );
+
+  const [activeSection, setActiveSection] = useState<NavSection>(() =>
+    initialTxQuery.present ? "verify" : "dashboard",
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [address, setAddress] = useState("");
@@ -134,7 +145,7 @@ function Dashboard(): JSX.Element {
   const [loading, setLoading] = useState(false);
 
   const [selectedTxHash, setSelectedTxHash] = useState<string | undefined>(
-    undefined,
+    () => initialTxQuery.txHash ?? undefined,
   );
   const [historyRefreshTrigger, setHistoryRefreshTrigger] = useState(0);
   const [historyResult, setHistoryResult] = useState<IssuerProofsResult | null>(
@@ -538,7 +549,15 @@ function Dashboard(): JSX.Element {
 
           {/* VERIFY PROOF (kept mounted so verification state persists) */}
           <div className={activeSection === "verify" ? "" : "qp-section-hidden"}>
-            <VerifyProofCard selectedTxHash={selectedTxHash} />
+            <VerifyProofCard
+              selectedTxHash={selectedTxHash}
+              initialUrlTxHash={initialTxQuery.txHash}
+              initialUrlTxError={
+                initialTxQuery.invalid
+                  ? "Invalid transaction hash in URL query parameter (?tx=). Expected a 64-character hexadecimal transaction hash."
+                  : null
+              }
+            />
           </div>
 
           {/* PROOF HISTORY (kept mounted so loaded ledger persists) */}

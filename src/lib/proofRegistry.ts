@@ -48,12 +48,41 @@ export const SEARCH_PAGE_LIMIT = 50;
 export const MAX_SEARCH_PAGE_LIMIT = 100;
 export const MAX_SEARCH_PAGES = 100;
 export const PQC_HYBRID_EXTENSION_TYPE = "/qorechain.pqc.v1.PQCHybridSignature";
+export const PQC_VERIFY_EVENT_TYPE = "pqc_verify";
+export const PQC_HYBRID_VERIFY_EVENT_TYPE = "pqc_hybrid_verify";
 export const MSG_SEND_TYPE_URL = "/cosmos.bank.v1beta1.MsgSend";
+export const DIANA_SAMPLE_PROOF_TX_HASH =
+  "A02612F4B22557273E3ADB55803D5A06F6403433F50EC4D1E82E143AA0A170C5";
+export const DUMMY_SAMPLE_DOCUMENT_PATH = "/sample-qoreproof-demo.pdf";
 
 const TX_HASH_RE = /^[0-9a-fA-F]{64}$/;
 const INTEGER_STR_RE = /^[0-9]+$/;
 
 export type PqcEvidenceStatus = "present" | "absent" | "unknown";
+
+export type PqcVerifyEventStatus =
+  | "verified"
+  | "failed"
+  | "wrong_issuer"
+  | "absent"
+  | "malformed"
+  | "unknown";
+
+export interface PqcPolicyEventDetails {
+  status: string | null;
+  issuerAddress: string | null;
+  keyType: string | null;
+  algorithmId: string | null;
+  hybridMode: string | null;
+}
+
+export interface PqcChainVerificationDetails {
+  status: PqcVerifyEventStatus;
+  rawStatus: string | null;
+  issuerAddress: string | null;
+  algorithmId: string | null;
+  policyEvent: PqcPolicyEventDetails | null;
+}
 
 export type ProofVerificationStatus =
   | "VERIFIED"
@@ -112,7 +141,10 @@ export interface OnChainProofRecord {
   gasUsed: string | null;
   gasWanted: string | null;
   memo: ProofMemoPayload;
+  /** Extension presence in tx.body.extension_options (not node verification proof). */
   pqcEvidenceStatus: PqcEvidenceStatus;
+  /** Node-emitted PQC verification evidence from tx_response.events. */
+  pqcVerifyEvent: PqcChainVerificationDetails;
 }
 
 export interface AnchorProofResult {
@@ -132,6 +164,25 @@ export interface VerifyProofResult {
   matches: OnChainProofRecord[];
   paginationComplete?: boolean;
   reason: string;
+}
+
+export type InspectProofTxStatus =
+  | "ON_CHAIN_RECORD_VERIFIED"
+  | "TX_FAILED"
+  | "INVALID_PROOF_TX"
+  | "NOT_FOUND";
+
+export interface InspectProofTxResult {
+  status: InspectProofTxStatus;
+  txHash: string;
+  record: OnChainProofRecord | null;
+  reason: string;
+}
+
+export interface ParsedTxQueryParam {
+  present: boolean;
+  txHash: string | null;
+  invalid: boolean;
 }
 
 export interface IssuerProofsResult {
@@ -209,6 +260,42 @@ export function normalizeTxHash(raw: string): string | null {
   const trimmed = raw.trim().replace(/^0x/i, "");
   if (!TX_HASH_RE.test(trimmed)) return null;
   return trimmed.toUpperCase();
+}
+
+/**
+ * Strictly parses and validates a `?tx=<TX_HASH>` URL query string.
+ * Rejects empty, duplicate, or non-64-hex values without throwing.
+ */
+export function parseTxQueryParam(search: string): ParsedTxQueryParam {
+  const params = new URLSearchParams(search);
+  const values = params.getAll("tx");
+  if (values.length === 0) {
+    return { present: false, txHash: null, invalid: false };
+  }
+  if (values.length !== 1) {
+    return { present: true, txHash: null, invalid: true };
+  }
+  const normalized = normalizeTxHash(values[0]);
+  if (!normalized) {
+    return { present: true, txHash: null, invalid: true };
+  }
+  return { present: true, txHash: normalized, invalid: false };
+}
+
+/**
+ * Builds a shareable `/?tx=<TX_HASH>` link anchored to the current application origin.
+ */
+export function buildShareableTxUrl(txHash: string, originOrUrl: string): string {
+  const normalized = normalizeTxHash(txHash);
+  if (!normalized) {
+    throw new ProofRegistryError(
+      "INVALID_INPUT",
+      "Expected a 64-character hexadecimal transaction hash.",
+    );
+  }
+  const url = new URL("/", originOrUrl);
+  url.searchParams.set("tx", normalized);
+  return url.toString();
 }
 
 export function toShieldState(value: unknown): QorexShieldState | "unknown" {
@@ -349,6 +436,176 @@ export function normalizeRestError(
  * Inspects actual on-chain tx `extension_options` for `/qorechain.pqc.v1.PQCHybridSignature`.
  * Never infers PQC status from wallet capability flags.
  */
+function normalizeOptionalString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parsePqcEventAttributes(
+  rawEvent: Record<string, unknown>,
+): { attributes: Map<string, string>; malformed: boolean } {
+  const rawAttrs = rawEvent.attributes;
+  if (!Array.isArray(rawAttrs)) {
+    return { attributes: new Map(), malformed: true };
+  }
+  const attributes = new Map<string, string>();
+  for (const attr of rawAttrs) {
+    if (typeof attr !== "object" || attr === null) {
+      return { attributes: new Map(), malformed: true };
+    }
+    const attrObj = attr as Record<string, unknown>;
+    const key = normalizeOptionalString(attrObj.key);
+    if (!key) {
+      return { attributes: new Map(), malformed: true };
+    }
+    if (
+      attrObj.value !== undefined &&
+      attrObj.value !== null &&
+      typeof attrObj.value !== "string"
+    ) {
+      return { attributes: new Map(), malformed: true };
+    }
+    attributes.set(
+      key,
+      typeof attrObj.value === "string" ? attrObj.value.trim() : "",
+    );
+  }
+  return { attributes, malformed: false };
+}
+
+/**
+ * Inspects node-emitted `pqc_hybrid_verify` and `pqc_verify` events from `tx_response.events`.
+ * Strictly independent from tx extension presence (`inspectPqcExtension`).
+ */
+export function inspectPqcVerifyEvent(
+  txResponse: unknown,
+  expectedIssuerAddress?: string | null,
+): PqcChainVerificationDetails {
+  const normalizedExpectedIssuer = normalizeOptionalString(expectedIssuerAddress);
+  const makeResult = (
+    status: PqcVerifyEventStatus,
+    overrides: Partial<Omit<PqcChainVerificationDetails, "status">> = {},
+  ): PqcChainVerificationDetails => ({
+    status,
+    rawStatus: overrides.rawStatus ?? null,
+    issuerAddress: overrides.issuerAddress ?? null,
+    algorithmId: overrides.algorithmId ?? null,
+    policyEvent: overrides.policyEvent ?? null,
+  });
+
+  if (typeof txResponse !== "object" || txResponse === null) {
+    return makeResult("unknown");
+  }
+  const rawEvents = (txResponse as Record<string, unknown>).events;
+  if (rawEvents === undefined || rawEvents === null) {
+    return makeResult("unknown");
+  }
+  if (!Array.isArray(rawEvents)) {
+    return makeResult("malformed");
+  }
+
+  const parsedPolicies: PqcPolicyEventDetails[] = [];
+  const hybridCandidates: Array<{
+    malformed: boolean;
+    rawStatus: string | null;
+    issuerAddress: string | null;
+    algorithmId: string | null;
+  }> = [];
+
+  for (const rawEv of rawEvents) {
+    if (typeof rawEv !== "object" || rawEv === null) {
+      return makeResult("malformed");
+    }
+    const evObj = rawEv as Record<string, unknown>;
+    if (typeof evObj.type !== "string") {
+      return makeResult("malformed");
+    }
+    if (evObj.type === PQC_VERIFY_EVENT_TYPE) {
+      const { attributes, malformed } = parsePqcEventAttributes(evObj);
+      if (!malformed) {
+        parsedPolicies.push({
+          status: normalizeOptionalString(attributes.get("status")),
+          issuerAddress: normalizeOptionalString(attributes.get("address")),
+          keyType: normalizeOptionalString(attributes.get("key_type")),
+          algorithmId: normalizeOptionalString(attributes.get("algorithm_id")),
+          hybridMode: normalizeOptionalString(attributes.get("hybrid_mode")),
+        });
+      }
+    } else if (evObj.type === PQC_HYBRID_VERIFY_EVENT_TYPE) {
+      const { attributes, malformed } = parsePqcEventAttributes(evObj);
+      const rawStatus = normalizeOptionalString(attributes.get("status"));
+      const issuerAddress = normalizeOptionalString(attributes.get("address"));
+      const algorithmId = normalizeOptionalString(attributes.get("algorithm_id"));
+      hybridCandidates.push({
+        malformed: malformed || !rawStatus,
+        rawStatus,
+        issuerAddress,
+        algorithmId,
+      });
+    }
+  }
+
+  // When expectedIssuerAddress is known, never fall back to another issuer's policy event.
+  const policyEvent = normalizedExpectedIssuer
+    ? (parsedPolicies.find((p) => p.issuerAddress === normalizedExpectedIssuer) ?? null)
+    : (parsedPolicies[0] ?? null);
+
+  if (hybridCandidates.length === 0) {
+    return makeResult("absent", { policyEvent });
+  }
+
+  const malformedCandidate = hybridCandidates.find((c) => c.malformed);
+  if (malformedCandidate) {
+    return makeResult("malformed", {
+      rawStatus: malformedCandidate.rawStatus,
+      issuerAddress: malformedCandidate.issuerAddress,
+      algorithmId: malformedCandidate.algorithmId,
+      policyEvent,
+    });
+  }
+
+  const failedCandidate = hybridCandidates.find((c) => c.rawStatus !== "verified");
+  if (failedCandidate) {
+    return makeResult("failed", {
+      rawStatus: failedCandidate.rawStatus,
+      issuerAddress: failedCandidate.issuerAddress,
+      algorithmId: failedCandidate.algorithmId,
+      policyEvent,
+    });
+  }
+
+  if (normalizedExpectedIssuer) {
+    const matched = hybridCandidates.find(
+      (c) => c.issuerAddress === normalizedExpectedIssuer,
+    );
+    if (!matched) {
+      const firstWithMissingAddr = hybridCandidates.find((c) => !c.issuerAddress);
+      const first = hybridCandidates[0];
+      return makeResult(firstWithMissingAddr ? "malformed" : "wrong_issuer", {
+        rawStatus: first.rawStatus,
+        issuerAddress: first.issuerAddress,
+        algorithmId: first.algorithmId,
+        policyEvent,
+      });
+    }
+    return makeResult("verified", {
+      rawStatus: "verified",
+      issuerAddress: matched.issuerAddress,
+      algorithmId: matched.algorithmId,
+      policyEvent,
+    });
+  }
+
+  const verified = hybridCandidates[0];
+  return makeResult("verified", {
+    rawStatus: "verified",
+    issuerAddress: verified.issuerAddress,
+    algorithmId: verified.algorithmId,
+    policyEvent,
+  });
+}
+
 export function inspectPqcExtension(rawTx: unknown): PqcEvidenceStatus {
   if (typeof rawTx !== "object" || rawTx === null) return "unknown";
   const txObj = rawTx as Record<string, unknown>;
@@ -532,6 +789,7 @@ export function evaluateOnChainProofTx(params: {
       typeof txResponse.gas_wanted === "string" ? txResponse.gas_wanted : null,
     memo: parsedMemo,
     pqcEvidenceStatus: inspectPqcExtension(rawTx),
+    pqcVerifyEvent: inspectPqcVerifyEvent(txResponse, send.fromAddress),
   };
 
   if (expectedSha256Hex !== undefined) {
@@ -1318,6 +1576,116 @@ export async function anchorDocumentProof(params: {
   };
 }
 
+async function fetchRawTxByNormalizedHash(params: {
+  normalizedHash: string;
+  client?: QoreChainClient;
+  deps?: ProofRegistryDeps;
+}): Promise<{ found: true; res: GetTxResponse } | { found: false; reason: string }> {
+  const { normalizedHash, client, deps } = params;
+  const fetchTx =
+    deps?.getTx ??
+    (client ? (h: string) => getTx(client.rest, h) : undefined);
+  if (!fetchTx) {
+    throw new ProofRegistryError(
+      "INVALID_INPUT",
+      "A QoreChain client or transaction fetcher is required.",
+    );
+  }
+
+  let res: GetTxResponse;
+  try {
+    res = await fetchTx(normalizedHash);
+  } catch (err) {
+    if (
+      err instanceof QoreHttpError &&
+      (err.status === 404 ||
+        (err.status === 400 &&
+          typeof err.body === "string" &&
+          /tx\s*(\([^)]+\)\s*)?not\s*found/i.test(err.body)))
+    ) {
+      return {
+        found: false,
+        reason: "Transaction hash was not found on Diana Testnet.",
+      };
+    }
+    throw normalizeRestError(err, "fetching transaction by hash");
+  }
+
+  if (typeof res !== "object" || res === null || Array.isArray(res)) {
+    throw new ProofRegistryError(
+      "MALFORMED_RESPONSE",
+      "Diana Testnet REST returned a malformed transaction payload.",
+    );
+  }
+
+  if (!res.tx_response) {
+    return {
+      found: false,
+      reason: "Transaction hash has not been included on Diana Testnet yet.",
+    };
+  }
+
+  return { found: true, res };
+}
+
+/**
+ * Inspects a Diana Testnet proof transaction by hash alone (read-only, without
+ * wallet connection or local document upload). Returns `ON_CHAIN_RECORD_VERIFIED`
+ * when chain tx, memo v1, and derived anchor payment are valid, kept distinct
+ * from document integrity verification (`VERIFIED`).
+ */
+export async function inspectProofTxByHash(params: {
+  txHash: string;
+  client?: QoreChainClient;
+  deps?: ProofRegistryDeps;
+}): Promise<InspectProofTxResult> {
+  const { txHash, client, deps } = params;
+  const normalizedHash = normalizeTxHash(txHash);
+  if (!normalizedHash) {
+    throw new ProofRegistryError(
+      "INVALID_INPUT",
+      "Expected a 64-character hexadecimal transaction hash.",
+    );
+  }
+
+  const fetched = await fetchRawTxByNormalizedHash({
+    normalizedHash,
+    client,
+    deps,
+  });
+  if (!fetched.found) {
+    return {
+      status: "NOT_FOUND",
+      txHash: normalizedHash,
+      record: null,
+      reason: fetched.reason,
+    };
+  }
+
+  const evaluation = evaluateOnChainProofTx({
+    rawTx: fetched.res.tx,
+    txResponse: fetched.res.tx_response,
+  });
+
+  if (evaluation.status === "VERIFIED") {
+    return {
+      status: "ON_CHAIN_RECORD_VERIFIED",
+      txHash: normalizedHash,
+      record: evaluation.record,
+      reason:
+        "On-chain transaction, QoreProof v1 memo, and derived anchor payment are valid on Diana Testnet. Upload the local document to confirm its SHA-256 hash matches.",
+    };
+  }
+
+  return {
+    status:
+      evaluation.status === "TX_FAILED" ? "TX_FAILED" : "INVALID_PROOF_TX",
+    txHash: normalizedHash,
+    record: evaluation.record,
+    reason: evaluation.reason,
+  };
+}
+
 /**
  * Independently verifies a document's SHA-256 hash against a specific transaction hash.
  */
@@ -1343,60 +1711,25 @@ export async function verifyProofByTxHash(params: {
   }
 
   const expectedAnchorAddress = deriveProofAnchorAddress(sha256Hex);
-  const fetchTx =
-    deps?.getTx ??
-    (client ? (h: string) => getTx(client.rest, h) : undefined);
-  if (!fetchTx) {
-    throw new ProofRegistryError(
-      "INVALID_INPUT",
-      "A QoreChain client or transaction fetcher is required.",
-    );
-  }
-
-  let res: GetTxResponse;
-  try {
-    res = await fetchTx(normalizedHash);
-  } catch (err) {
-    if (
-      err instanceof QoreHttpError &&
-      (err.status === 404 ||
-        (err.status === 400 &&
-          typeof err.body === "string" &&
-          /tx\s*(\([^)]+\)\s*)?not\s*found/i.test(err.body)))
-    ) {
-      return {
-        status: "NOT_FOUND",
-        sha256Hex,
-        expectedAnchorAddress,
-        record: null,
-        matches: [],
-        reason: "Transaction hash was not found on Diana Testnet.",
-      };
-    }
-    throw normalizeRestError(err, "fetching transaction by hash");
-  }
-
-  if (typeof res !== "object" || res === null || Array.isArray(res)) {
-    throw new ProofRegistryError(
-      "MALFORMED_RESPONSE",
-      "Diana Testnet REST returned a malformed transaction payload.",
-    );
-  }
-
-  if (!res.tx_response) {
+  const fetched = await fetchRawTxByNormalizedHash({
+    normalizedHash,
+    client,
+    deps,
+  });
+  if (!fetched.found) {
     return {
       status: "NOT_FOUND",
       sha256Hex,
       expectedAnchorAddress,
       record: null,
       matches: [],
-      reason: "Transaction hash has not been included on Diana Testnet yet.",
+      reason: fetched.reason,
     };
   }
 
   const evaluation = evaluateOnChainProofTx({
-    rawTx: res.tx,
-    txResponse: res.tx_response,
+    rawTx: fetched.res.tx,
+    txResponse: fetched.res.tx_response,
     expectedSha256Hex: sha256Hex,
   });
 

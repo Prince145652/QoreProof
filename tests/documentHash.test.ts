@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import { isValidBech32 } from "@qorechain/sdk";
 
 import {
+  createModifiedCopyBytes,
   deriveProofAnchorAddress,
   DocumentHashError,
   encodeProofMemo,
@@ -12,6 +14,7 @@ import {
   MAX_DOCUMENT_BYTES,
   MAX_MEMO_UTF8_BYTES,
   parseProofMemo,
+  runLocalTamperSimulation,
   utf8ByteLength,
 } from "../src/lib/documentHash.js";
 
@@ -113,4 +116,39 @@ test("parseProofMemo rejects invalid hashes, versions, non-JSON, and oversized m
   });
   assert.equal(utf8ByteLength(oversized) > MAX_MEMO_UTF8_BYTES, true);
   assert.equal(parseProofMemo(oversized), null);
+});
+
+test("createModifiedCopyBytes flips 1 byte safely without mutating the source array", () => {
+  const original = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+  const copyBefore = new Uint8Array(original);
+  const res = createModifiedCopyBytes(original);
+
+  assert.deepEqual(original, copyBefore);
+  assert.equal(res.modifiedBytes.length, original.length);
+  assert.equal(res.byteOffset, original.length - 1);
+  assert.notEqual(res.modifiedBytes[res.byteOffset], original[res.byteOffset]);
+
+  assert.throws(
+    () => createModifiedCopyBytes(new Uint8Array(0)),
+    (err: unknown) =>
+      err instanceof DocumentHashError && err.code === "INVALID_METADATA",
+  );
+});
+
+test("runLocalTamperSimulation verifies unmodified dummy sample PDF and detects 1-byte tamper HASH_MISMATCH", async () => {
+  const pdfBytes = new Uint8Array(fs.readFileSync("public/sample-qoreproof-demo.pdf"));
+  assert.equal(new TextDecoder("ascii").decode(pdfBytes.slice(0, 8)), "%PDF-1.4");
+
+  const sim = await runLocalTamperSimulation(pdfBytes, {
+    fileName: "sample-qoreproof-demo.pdf",
+    timestampSec: 1764480000,
+  });
+
+  assert.equal(sim.byteLength, 724);
+  assert.equal(sim.originalCheck.status, "VERIFIED");
+  assert.equal(sim.tamperedCheck.status, "HASH_MISMATCH");
+  assert.equal(sim.originalCheck.sha256Hex, sim.referenceSha256Hex);
+  assert.notEqual(sim.tamperedCheck.sha256Hex, sim.referenceSha256Hex);
+  assert.notEqual(sim.tamperedCheck.anchorAddress, sim.referenceAnchorAddress);
+  assert.equal(sim.referenceMemo.s, 724);
 });

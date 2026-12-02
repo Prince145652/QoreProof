@@ -17,16 +17,22 @@ import {
 import {
   anchorDocumentProof,
   buildProofAnchorPlan,
+  buildShareableTxUrl,
   checkPreBroadcastBalance,
   deriveRegisterPreflightState,
   deriveRegisterRecheckState,
+  DIANA_SAMPLE_PROOF_TX_HASH,
   evaluateOnChainProofTx,
   fetchAdvisoryAnchorFee,
   fetchProofsByIssuer,
   fetchProofsByIssuerPaginated,
   inspectPqcExtension,
+  inspectPqcVerifyEvent,
+  inspectProofTxByHash,
   MAX_SEARCH_PAGE_LIMIT,
   MAX_SEARCH_PAGES,
+  normalizeTxHash,
+  parseTxQueryParam,
   PQC_HYBRID_EXTENSION_TYPE,
   ProofRegistryError,
   toSafeUiErrorMessage,
@@ -35,6 +41,7 @@ import {
   verifyProofByTxHash,
 } from "../src/lib/proofRegistry.js";
 import type { QorexConnectionSnapshot } from "../src/lib/qorexWallet.js";
+import { copyTxShareLink } from "../src/lib/shareLink.js";
 
 const ISSUER_ADDR = bytesToBech32(new Uint8Array(20).fill(7), "qor");
 const OTHER_ADDR = bytesToBech32(new Uint8Array(20).fill(9), "qor");
@@ -114,6 +121,7 @@ function makeChainTx(params: {
   fromAddress?: string;
   amount?: string;
   includePqc?: boolean;
+  events?: unknown;
 }) {
   return {
     tx: {
@@ -145,6 +153,7 @@ function makeChainTx(params: {
       code: params.code ?? 0,
       gas_used: "189178",
       gas_wanted: "300000",
+      ...(params.events !== undefined ? { events: params.events } : {}),
     },
   };
 }
@@ -1376,4 +1385,476 @@ test("toSafeUiErrorMessage sanitizes unexpected runtime errors while preserving 
 
   const unexpected = new Error("<html>internal 502 gateway trace</html>");
   assert.equal(toSafeUiErrorMessage(unexpected, "Safe generic fallback."), "Safe generic fallback.");
+});
+
+test("inspectPqcVerifyEvent parses verified pqc_hybrid_verify and matching pqc_verify policy event", () => {
+  const txResponse = {
+    txhash: TX_HASH,
+    height: "11037575",
+    code: 0,
+    events: [
+      {
+        type: "pqc_verify",
+        attributes: [
+          { key: "address", value: ISSUER_ADDR, index: true },
+          { key: "key_type", value: "hybrid", index: true },
+          { key: "algorithm_id", value: "dilithium5", index: true },
+          { key: "hybrid_mode", value: "required", index: true },
+          { key: "status", value: "algorithm_active", index: true },
+        ],
+      },
+      {
+        type: "pqc_hybrid_verify",
+        attributes: [
+          { key: "address", value: ISSUER_ADDR, index: true },
+          { key: "algorithm_id", value: "dilithium5", index: true },
+          { key: "status", value: "verified", index: true },
+        ],
+      },
+    ],
+  };
+
+  const result = inspectPqcVerifyEvent(txResponse, ISSUER_ADDR);
+  assert.equal(result.status, "verified");
+  assert.equal(result.rawStatus, "verified");
+  assert.equal(result.issuerAddress, ISSUER_ADDR);
+  assert.equal(result.algorithmId, "dilithium5");
+  assert.deepEqual(result.policyEvent, {
+    status: "algorithm_active",
+    issuerAddress: ISSUER_ADDR,
+    keyType: "hybrid",
+    algorithmId: "dilithium5",
+    hybridMode: "required",
+  });
+});
+
+test("inspectPqcVerifyEvent rejects non-verified statuses as failed", () => {
+  for (const badStatus of ["failed", "rejected", "unverified", "VERIFIED_PARTIAL"]) {
+    const res = inspectPqcVerifyEvent(
+      {
+        events: [
+          {
+            type: "pqc_hybrid_verify",
+            attributes: [
+              { key: "address", value: ISSUER_ADDR },
+              { key: "algorithm_id", value: "dilithium5" },
+              { key: "status", value: badStatus },
+            ],
+          },
+        ],
+      },
+      ISSUER_ADDR,
+    );
+    assert.equal(res.status, "failed");
+    assert.equal(res.rawStatus, badStatus);
+  }
+});
+
+test("inspectPqcVerifyEvent returns absent when events array has no pqc_hybrid_verify event", () => {
+  const emptyEvents = inspectPqcVerifyEvent({ events: [] }, ISSUER_ADDR);
+  assert.equal(emptyEvents.status, "absent");
+  assert.equal(emptyEvents.policyEvent, null);
+
+  const unrelatedEvents = inspectPqcVerifyEvent(
+    {
+      events: [
+        {
+          type: "transfer",
+          attributes: [{ key: "sender", value: ISSUER_ADDR }],
+        },
+        {
+          type: "pqc_verify",
+          attributes: [
+            { key: "address", value: ISSUER_ADDR },
+            { key: "key_type", value: "hybrid" },
+            { key: "algorithm_id", value: "dilithium5" },
+            { key: "hybrid_mode", value: "required" },
+            { key: "status", value: "algorithm_active" },
+          ],
+        },
+      ],
+    },
+    ISSUER_ADDR,
+  );
+  assert.equal(unrelatedEvents.status, "absent");
+  assert.equal(unrelatedEvents.policyEvent?.algorithmId, "dilithium5");
+});
+
+test("inspectPqcVerifyEvent returns malformed for corrupted events or missing required attributes", () => {
+  assert.equal(inspectPqcVerifyEvent({ events: "not-an-array" }, ISSUER_ADDR).status, "malformed");
+  assert.equal(inspectPqcVerifyEvent({ events: [null] }, ISSUER_ADDR).status, "malformed");
+  assert.equal(inspectPqcVerifyEvent({ events: [{ type: 42 }] }, ISSUER_ADDR).status, "malformed");
+  assert.equal(
+    inspectPqcVerifyEvent(
+      { events: [{ type: "pqc_hybrid_verify", attributes: "invalid" }] },
+      ISSUER_ADDR,
+    ).status,
+    "malformed",
+  );
+  assert.equal(
+    inspectPqcVerifyEvent(
+      {
+        events: [
+          {
+            type: "pqc_hybrid_verify",
+            attributes: [
+              { key: "address", value: ISSUER_ADDR },
+              { key: "algorithm_id", value: "dilithium5" },
+            ],
+          },
+        ],
+      },
+      ISSUER_ADDR,
+    ).status,
+    "malformed",
+  );
+  assert.equal(
+    inspectPqcVerifyEvent(
+      {
+        events: [
+          {
+            type: "pqc_hybrid_verify",
+            attributes: [
+              { key: "status", value: "verified" },
+              { key: "algorithm_id", value: "dilithium5" },
+            ],
+          },
+        ],
+      },
+      ISSUER_ADDR,
+    ).status,
+    "malformed",
+  );
+});
+
+test("inspectPqcVerifyEvent returns wrong_issuer on issuer mismatch and never falls back to another issuer policy", () => {
+  const res = inspectPqcVerifyEvent(
+    {
+      events: [
+        {
+          type: "pqc_verify",
+          attributes: [
+            { key: "address", value: OTHER_ADDR },
+            { key: "key_type", value: "hybrid" },
+            { key: "algorithm_id", value: "dilithium5" },
+            { key: "hybrid_mode", value: "required" },
+            { key: "status", value: "algorithm_active" },
+          ],
+        },
+        {
+          type: "pqc_hybrid_verify",
+          attributes: [
+            { key: "address", value: OTHER_ADDR },
+            { key: "algorithm_id", value: "dilithium5" },
+            { key: "status", value: "verified" },
+          ],
+        },
+      ],
+    },
+    ISSUER_ADDR,
+  );
+  assert.equal(res.status, "wrong_issuer");
+  assert.equal(res.issuerAddress, OTHER_ADDR);
+  assert.equal(res.policyEvent, null);
+});
+
+test("evaluateOnChainProofTx keeps extension presence independent from chain pqc_hybrid_verify status", () => {
+  const anchorAddr = deriveProofAnchorAddress(SHA256_A);
+  const memo = encodeProofMemo({
+    sha256Hex: SHA256_A,
+    fileSize: 42,
+    timestampSec: 1764480000,
+  }).memo;
+
+  // Extension present in tx_body, but chain pqc_hybrid_verify absent
+  const absentEventTx = makeChainTx({
+    memo,
+    toAddress: anchorAddr,
+    includePqc: true,
+    events: [],
+  });
+  const absentEval = evaluateOnChainProofTx({
+    rawTx: absentEventTx.tx,
+    txResponse: absentEventTx.tx_response,
+    expectedSha256Hex: SHA256_A,
+  });
+  assert.equal(absentEval.status, "VERIFIED");
+  assert.equal(absentEval.record?.pqcEvidenceStatus, "present");
+  assert.equal(absentEval.record?.pqcVerifyEvent.status, "absent");
+
+  // Extension present in tx_body, but chain pqc_hybrid_verify reports wrong issuer
+  const wrongIssuerTx = makeChainTx({
+    memo,
+    toAddress: anchorAddr,
+    includePqc: true,
+    events: [
+      {
+        type: "pqc_hybrid_verify",
+        attributes: [
+          { key: "address", value: OTHER_ADDR },
+          { key: "algorithm_id", value: "dilithium5" },
+          { key: "status", value: "verified" },
+        ],
+      },
+    ],
+  });
+  const wrongIssuerEval = evaluateOnChainProofTx({
+    rawTx: wrongIssuerTx.tx,
+    txResponse: wrongIssuerTx.tx_response,
+    expectedSha256Hex: SHA256_A,
+  });
+  assert.equal(wrongIssuerEval.status, "VERIFIED");
+  assert.equal(wrongIssuerEval.record?.pqcEvidenceStatus, "present");
+  assert.equal(wrongIssuerEval.record?.pqcVerifyEvent.status, "wrong_issuer");
+});
+
+test("inspectProofTxByHash returns ON_CHAIN_RECORD_VERIFIED without local file and handles missing/failed/invalid transactions", async () => {
+  const anchorAddr = deriveProofAnchorAddress(SHA256_A);
+  const memo = encodeProofMemo({
+    sha256Hex: SHA256_A,
+    fileSize: 128,
+    timestampSec: 1764480000,
+  }).memo;
+  const validChainTx = makeChainTx({
+    memo,
+    toAddress: anchorAddr,
+    includePqc: true,
+    events: [
+      {
+        type: "pqc_hybrid_verify",
+        attributes: [
+          { key: "address", value: ISSUER_ADDR },
+          { key: "algorithm_id", value: "dilithium5" },
+          { key: "status", value: "verified" },
+        ],
+      },
+    ],
+  });
+
+  // Valid tx -> ON_CHAIN_RECORD_VERIFIED (never "VERIFIED")
+  const validRes = await inspectProofTxByHash({
+    txHash: TX_HASH.toLowerCase(),
+    deps: {
+      getTx: async (h) => {
+        assert.equal(h, TX_HASH.toUpperCase());
+        return validChainTx as GetTxResponse;
+      },
+    },
+  });
+  assert.equal(validRes.status, "ON_CHAIN_RECORD_VERIFIED");
+  assert.equal(validRes.txHash, TX_HASH.toUpperCase());
+  assert.equal(validRes.record?.pqcVerifyEvent.status, "verified");
+
+  // Invalid hash -> rejected locally before network call
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      inspectProofTxByHash({
+        txHash: "not-a-valid-tx-hash",
+        deps: {
+          getTx: async () => {
+            calls += 1;
+            return validChainTx as GetTxResponse;
+          },
+        },
+      }),
+    (err: unknown) => err instanceof ProofRegistryError && err.code === "INVALID_INPUT",
+  );
+  assert.equal(calls, 0);
+
+  // Missing tx (404) -> NOT_FOUND
+  const notFoundRes = await inspectProofTxByHash({
+    txHash: TX_HASH,
+    deps: {
+      getTx: async () => {
+        throw new QoreHttpError(404, "not found", "http://localhost/tx");
+      },
+    },
+  });
+  assert.equal(notFoundRes.status, "NOT_FOUND");
+  assert.equal(notFoundRes.record, null);
+
+  // Failed on-chain tx -> TX_FAILED
+  const failedChainTx = makeChainTx({
+    memo,
+    toAddress: anchorAddr,
+    code: 5,
+  });
+  const failedRes = await inspectProofTxByHash({
+    txHash: TX_HASH,
+    deps: { getTx: async () => failedChainTx as GetTxResponse },
+  });
+  assert.equal(failedRes.status, "TX_FAILED");
+  assert.equal(failedRes.record, null);
+
+  // Invalid proof tx (non-QoreProof memo) -> INVALID_PROOF_TX
+  const badMemoTx = makeChainTx({
+    memo: "plain-memo",
+    toAddress: anchorAddr,
+  });
+  const invalidProofRes = await inspectProofTxByHash({
+    txHash: TX_HASH,
+    deps: { getTx: async () => badMemoTx as GetTxResponse },
+  });
+  assert.equal(invalidProofRes.status, "INVALID_PROOF_TX");
+  assert.equal(invalidProofRes.record, null);
+});
+
+test("parseTxQueryParam validates and normalizes ?tx= strictly and rejects invalid query values", () => {
+  assert.deepEqual(parseTxQueryParam(""), {
+    present: false,
+    txHash: null,
+    invalid: false,
+  });
+
+  const lower = DIANA_SAMPLE_PROOF_TX_HASH.toLowerCase();
+  assert.deepEqual(parseTxQueryParam(`?tx=${lower}`), {
+    present: true,
+    txHash: DIANA_SAMPLE_PROOF_TX_HASH,
+    invalid: false,
+  });
+
+  assert.deepEqual(parseTxQueryParam(`?foo=bar&tx=0x${lower}`), {
+    present: true,
+    txHash: DIANA_SAMPLE_PROOF_TX_HASH,
+    invalid: false,
+  });
+
+  assert.deepEqual(parseTxQueryParam("?tx="), {
+    present: true,
+    txHash: null,
+    invalid: true,
+  });
+
+  assert.deepEqual(parseTxQueryParam("?tx=<script>alert(1)</script>"), {
+    present: true,
+    txHash: null,
+    invalid: true,
+  });
+
+  assert.deepEqual(parseTxQueryParam(`?tx=${lower}&tx=${lower}`), {
+    present: true,
+    txHash: null,
+    invalid: true,
+  });
+});
+
+test("buildShareableTxUrl constructs normalized root URL and rejects invalid hashes", () => {
+  const normalizedSample = normalizeTxHash(DIANA_SAMPLE_PROOF_TX_HASH);
+  assert.equal(normalizedSample, DIANA_SAMPLE_PROOF_TX_HASH);
+
+  const built = buildShareableTxUrl(
+    `0x${DIANA_SAMPLE_PROOF_TX_HASH.toLowerCase()}`,
+    "https://qoreproof.example/some/subpath?foo=bar",
+  );
+  assert.equal(
+    built,
+    `https://qoreproof.example/?tx=${DIANA_SAMPLE_PROOF_TX_HASH}`,
+  );
+
+  assert.throws(
+    () => buildShareableTxUrl("invalid-hash", "https://qoreproof.example"),
+    (err: unknown) => err instanceof ProofRegistryError && err.code === "INVALID_INPUT",
+  );
+});
+
+test("copyTxShareLink handles Clipboard API success, execCommand fallback, blocked clipboard, and invalid hashes", async () => {
+  const expectedUrl = `https://qoreproof.example/?tx=${DIANA_SAMPLE_PROOF_TX_HASH}`;
+
+  let clipboardArg = "";
+  const okPrimary = await copyTxShareLink(DIANA_SAMPLE_PROOF_TX_HASH.toLowerCase(), {
+    origin: "https://qoreproof.example",
+    writeText: async (text) => {
+      clipboardArg = text;
+    },
+  });
+  assert.equal(clipboardArg, expectedUrl);
+  assert.deepEqual(okPrimary, { url: expectedUrl, copied: true });
+
+  // Clipboard API denied -> falls back cleanly to execCopy
+  let execArg = "";
+  const okFallback = await copyTxShareLink(DIANA_SAMPLE_PROOF_TX_HASH, {
+    origin: "https://qoreproof.example",
+    writeText: async () => {
+      throw new Error("NotAllowedError");
+    },
+    execCopy: (text) => {
+      execArg = text;
+      return true;
+    },
+  });
+  assert.equal(execArg, expectedUrl);
+  assert.deepEqual(okFallback, { url: expectedUrl, copied: true });
+
+  // Both Clipboard API and execCopy unavailable -> still returns validated URL for manual copy
+  const blocked = await copyTxShareLink(DIANA_SAMPLE_PROOF_TX_HASH, {
+    origin: "https://qoreproof.example",
+    writeText: async () => {
+      throw new Error("NotAllowedError");
+    },
+    execCopy: () => false,
+  });
+  assert.deepEqual(blocked, { url: expectedUrl, copied: false });
+
+  await assert.rejects(
+    () =>
+      copyTxShareLink("invalid-hash", {
+        origin: "https://qoreproof.example",
+        writeText: async () => {},
+      }),
+    (err: unknown) => err instanceof ProofRegistryError && err.code === "INVALID_INPUT",
+  );
+});
+
+test("verifyProofByTxHash preserves record.memo.h alongside computed sha256Hex on HASH_MISMATCH while inspectProofTxByHash confirms ON_CHAIN_RECORD_VERIFIED", async () => {
+  const originalAnchor = deriveProofAnchorAddress(SHA256_A);
+  const originalMemo = encodeProofMemo({
+    sha256Hex: SHA256_A,
+    fileSize: 724,
+    timestampSec: 1764480000,
+  }).memo;
+  const txSample = makeChainTx({
+    memo: originalMemo,
+    toAddress: originalAnchor,
+    includePqc: true,
+    events: [
+      {
+        type: "pqc_hybrid_verify",
+        attributes: [
+          { key: "address", value: ISSUER_ADDR },
+          { key: "algorithm_id", value: "dilithium5" },
+          { key: "status", value: "verified" },
+        ],
+      },
+    ],
+  });
+
+  // Original file matches -> VERIFIED
+  const matched = await verifyProofByTxHash({
+    sha256Hex: SHA256_A,
+    txHash: TX_HASH,
+    deps: { getTx: async () => txSample as GetTxResponse },
+  });
+  assert.equal(matched.status, "VERIFIED");
+  assert.equal(matched.record?.memo.h, SHA256_A);
+  assert.equal(matched.sha256Hex, SHA256_A);
+
+  // Modified file differs -> HASH_MISMATCH with both hashes exposed for comparison
+  const mismatched = await verifyProofByTxHash({
+    sha256Hex: SHA256_B,
+    txHash: TX_HASH,
+    deps: { getTx: async () => txSample as GetTxResponse },
+  });
+  assert.equal(mismatched.status, "HASH_MISMATCH");
+  assert.equal(mismatched.record?.memo.h, SHA256_A);
+  assert.equal(mismatched.sha256Hex, SHA256_B);
+  assert.notEqual(mismatched.expectedAnchorAddress, mismatched.record?.recipientAddress);
+
+  // Tx-only inspection still distinguishes on-chain record validity from document integrity
+  const recordOnly = await inspectProofTxByHash({
+    txHash: TX_HASH,
+    deps: { getTx: async () => txSample as GetTxResponse },
+  });
+  assert.equal(recordOnly.status, "ON_CHAIN_RECORD_VERIFIED");
+  assert.equal(recordOnly.record?.memo.h, SHA256_A);
 });

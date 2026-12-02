@@ -1,9 +1,10 @@
 {
   "name": "qoreproof",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
-  "description": "A minimal Vite + React + TypeScript QoreChain dApp using @qorechain/sdk to read balances and tokenomics.",
+  "description": "Client-side SHA-256 document notarization and post-quantum hybrid proof verification dApp for QoreChain Diana Testnet.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

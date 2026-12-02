@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+} from "react";
 
 import { useWallet } from "../hooks/useWallet.js";
 import {
@@ -20,11 +27,13 @@ import {
   verifyProofByTxHash,
   type AdvisoryAnchorFeeResult,
   type AnchorProofResult,
+  type PqcChainVerificationDetails,
   type PreBroadcastBalanceCheck,
   type RegisterRecheckOutcome,
 } from "../lib/proofRegistry.js";
 import { getQoreClient } from "../lib/qoreClient.js";
 import { truncateAddress } from "../lib/qorexWallet.js";
+import { copyTxShareLink } from "../lib/shareLink.js";
 
 function formatPqcEvidence(status: "present" | "absent" | "unknown"): string {
   if (status === "present") {
@@ -34,6 +43,31 @@ function formatPqcEvidence(status: "present" | "absent" | "unknown"): string {
     return "Absent (no PQCHybridSignature found in tx extension_options)";
   }
   return "Unknown (tx extension_options unavailable)";
+}
+
+function formatPqcChainVerification(details?: PqcChainVerificationDetails | null): string {
+  if (!details) return "UNKNOWN (tx_response.events unavailable)";
+  const labelMap: Record<PqcChainVerificationDetails["status"], string> = {
+    verified: "VERIFIED",
+    failed: "FAILED",
+    wrong_issuer: "ISSUER MISMATCH",
+    absent: "ABSENT",
+    malformed: "MALFORMED",
+    unknown: "UNKNOWN",
+  };
+  const policy = details.policyEvent
+    ? [
+        details.policyEvent.algorithmId,
+        details.policyEvent.keyType,
+        details.policyEvent.hybridMode,
+        details.policyEvent.status,
+      ]
+        .filter(Boolean)
+        .join(" / ")
+    : null;
+  const algPart = details.algorithmId ? ` · algorithm=${details.algorithmId}` : "";
+  const policyPart = policy ? ` · pqc_verify=[${policy}]` : "";
+  return `${labelMap[details.status]}${algPart}${policyPart}`;
 }
 
 export function RegisterProofCard({
@@ -56,7 +90,22 @@ export function RegisterProofCard({
   const [hashing, setHashing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [fallbackShareUrl, setFallbackShareUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const blobRevokeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (blobRevokeTimerRef.current !== null) {
+        window.clearTimeout(blobRevokeTimerRef.current);
+      }
+    };
+  }, []);
   const [result, setResult] = useState<AnchorProofResult | null>(null);
   const [recheckOutcome, setRecheckOutcome] = useState<RegisterRecheckOutcome | null>(
     null,
@@ -321,6 +370,7 @@ export function RegisterProofCard({
       memo: result.plan.payload,
       shieldState: result.shieldState,
       pqcEvidenceStatus: result.verifiedRecord?.pqcEvidenceStatus ?? "unknown",
+      pqcVerifyEvent: result.verifiedRecord?.pqcVerifyEvent ?? null,
       height: result.verifiedRecord?.height ?? null,
       timestamp: result.verifiedRecord?.timestamp ?? null,
     };
@@ -332,7 +382,12 @@ export function RegisterProofCard({
     link.href = url;
     link.download = `qoreproof-${result.plan.payload.h.slice(0, 12)}.json`;
     link.click();
-    URL.revokeObjectURL(url);
+    if (blobRevokeTimerRef.current !== null) {
+      window.clearTimeout(blobRevokeTimerRef.current);
+    }
+    blobRevokeTimerRef.current = window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
   }
 
   return (
@@ -598,9 +653,15 @@ export function RegisterProofCard({
                   <strong>QoreX Shield Status:</strong> {result.shieldState}
                 </div>
                 <div>
-                  <strong>On-Chain PQC Extension Evidence:</strong>{" "}
+                  <strong>Tx PQC Extension (extension_options):</strong>{" "}
                   {formatPqcEvidence(
                     result.verifiedRecord?.pqcEvidenceStatus ?? "unknown",
+                  )}
+                </div>
+                <div>
+                  <strong>Chain PQC Verification (pqc_hybrid_verify):</strong>{" "}
+                  {formatPqcChainVerification(
+                    result.verifiedRecord?.pqcVerifyEvent ?? null,
                   )}
                 </div>
               </div>
@@ -623,7 +684,55 @@ export function RegisterProofCard({
                 >
                   Download Proof Receipt (.json)
                 </button>
+                {isVerified && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetHash = result.verifiedRecord?.txHash ?? result.txHash;
+                      setFallbackShareUrl(null);
+                      void copyTxShareLink(targetHash)
+                        .then(({ url, copied }) => {
+                          if (copied) {
+                            setCopiedShare(true);
+                            if (copyTimerRef.current !== null) {
+                              window.clearTimeout(copyTimerRef.current);
+                            }
+                            copyTimerRef.current = window.setTimeout(() => {
+                              setCopiedShare(false);
+                            }, 2000);
+                          } else {
+                            setCopiedShare(false);
+                            setFallbackShareUrl(url);
+                          }
+                        })
+                        .catch((err) => {
+                          setError(
+                            toSafeUiErrorMessage(
+                              err,
+                              "Unable to build shareable link for this transaction.",
+                            ),
+                          );
+                        });
+                    }}
+                    className="qp-btn qp-btn-sm"
+                  >
+                    {copiedShare ? "Copied Share Link!" : "Copy Share Link"}
+                  </button>
+                )}
               </div>
+              {fallbackShareUrl && (
+                <div style={{ marginTop: "0.65rem" }}>
+                  <div className="qp-label">Copy Share Link manually:</div>
+                  <input
+                    type="text"
+                    readOnly
+                    value={fallbackShareUrl}
+                    aria-label="Shareable proof URL"
+                    className="qp-input"
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </div>
+              )}
             </div>
           );
         })()}

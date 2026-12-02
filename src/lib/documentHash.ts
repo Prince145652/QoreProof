@@ -320,3 +320,119 @@ export function parseProofMemo(rawMemo: unknown): ProofMemoPayload | null {
     ...(record.n !== undefined ? { n: record.n } : {}),
   };
 }
+
+export interface ModifiedCopyResult {
+  modifiedBytes: Uint8Array;
+  byteOffset: number;
+  originalByte: number;
+  modifiedByte: number;
+}
+
+export interface LocalTamperSimulationResult {
+  byteLength: number;
+  byteOffset: number;
+  originalByte: number;
+  modifiedByte: number;
+  referenceSha256Hex: string;
+  referenceAnchorAddress: string;
+  referenceMemo: ProofMemoPayload;
+  originalCheck: {
+    sha256Hex: string;
+    anchorAddress: string;
+    status: "VERIFIED" | "HASH_MISMATCH";
+  };
+  tamperedCheck: {
+    sha256Hex: string;
+    anchorAddress: string;
+    status: "VERIFIED" | "HASH_MISMATCH";
+  };
+}
+
+function verifyLocalDigestAgainstReference(params: {
+  computedSha256Hex: string;
+  computedAnchorAddress: string;
+  referenceSha256Hex: string;
+  referenceAnchorAddress: string;
+}): "VERIFIED" | "HASH_MISMATCH" {
+  return params.computedSha256Hex === params.referenceSha256Hex &&
+    params.computedAnchorAddress === params.referenceAnchorAddress
+    ? "VERIFIED"
+    : "HASH_MISMATCH";
+}
+
+/**
+ * Deterministically flips 1 byte (`byte ^ 0x01`) on a copied byte array
+ * purely in memory for local tamper-detection simulations.
+ */
+export function createModifiedCopyBytes(
+  originalBytes: Uint8Array,
+  byteOffset: number = originalBytes.length - 1,
+): ModifiedCopyResult {
+  if (originalBytes.length === 0) {
+    throw new DocumentHashError(
+      "INVALID_METADATA",
+      "Document must contain at least 1 byte to demonstrate modification.",
+    );
+  }
+  const offset = Math.max(0, Math.min(originalBytes.length - 1, byteOffset));
+  const modifiedBytes = new Uint8Array(originalBytes);
+  const originalByte = modifiedBytes[offset];
+  const modifiedByte = originalByte ^ 0x01;
+  modifiedBytes[offset] = modifiedByte;
+  return {
+    modifiedBytes,
+    byteOffset: offset,
+    originalByte,
+    modifiedByte,
+  };
+}
+
+/**
+ * Runs a strictly local Original vs 1-Byte Modified SHA-256 simulation against a
+ * deterministic v1 reference digest. Never mocks or submits blockchain responses.
+ */
+export async function runLocalTamperSimulation(
+  originalBytes: Uint8Array,
+  options?: { byteOffset?: number; fileName?: string; timestampSec?: number },
+): Promise<LocalTamperSimulationResult> {
+  const originalDigest = await hashDocumentBytes(originalBytes);
+  const mod = createModifiedCopyBytes(originalBytes, options?.byteOffset);
+  const tamperedDigest = await hashDocumentBytes(mod.modifiedBytes);
+  const encoded = encodeProofMemo({
+    sha256Hex: originalDigest.sha256Hex,
+    fileSize: originalBytes.byteLength,
+    timestampSec: options?.timestampSec ?? Math.floor(Date.now() / 1000),
+    fileName: options?.fileName,
+    includeFileName: Boolean(options?.fileName),
+  });
+
+  return {
+    byteLength: originalBytes.byteLength,
+    byteOffset: mod.byteOffset,
+    originalByte: mod.originalByte,
+    modifiedByte: mod.modifiedByte,
+    referenceSha256Hex: encoded.payload.h,
+    referenceAnchorAddress: originalDigest.anchorAddress,
+    referenceMemo: encoded.payload,
+    originalCheck: {
+      sha256Hex: originalDigest.sha256Hex,
+      anchorAddress: originalDigest.anchorAddress,
+      status: verifyLocalDigestAgainstReference({
+        computedSha256Hex: originalDigest.sha256Hex,
+        computedAnchorAddress: originalDigest.anchorAddress,
+        referenceSha256Hex: encoded.payload.h,
+        referenceAnchorAddress: originalDigest.anchorAddress,
+      }),
+    },
+    tamperedCheck: {
+      sha256Hex: tamperedDigest.sha256Hex,
+      anchorAddress: tamperedDigest.anchorAddress,
+      status: verifyLocalDigestAgainstReference({
+        computedSha256Hex: tamperedDigest.sha256Hex,
+        computedAnchorAddress: tamperedDigest.anchorAddress,
+        referenceSha256Hex: encoded.payload.h,
+        referenceAnchorAddress: originalDigest.anchorAddress,
+      }),
+    },
+  };
+}
